@@ -7,6 +7,11 @@ const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg'); // Importamos el Pool de pg
 
+const { GoogleGenAI } = require('@google/genai');
+
+// Inicializar el cliente de Gemini
+const ai = new GoogleGenAI({});
+
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -84,6 +89,11 @@ app.post('/api/login', async (req, res) => {
 // Middleware para verificar el token
 const verificarToken = (req, res, next) => {
   const authHeader = req.headers['authorization'];
+
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Acceso denegado. Token no proporcionado o formato inválido.' });
+    }
+
   const token = authHeader && authHeader.split(' ')[1]; // Formato: "Bearer <token>"
 
   if (!token) {
@@ -1305,7 +1315,99 @@ app.get('/api/reportes', verificarToken, verificarRol([1, 2]), async (req, res) 
   }
 });
 
+// Endpoint del Asistente Virtual (con Streaming)
+app.post('/api/asistente/chat', verificarToken, async (req, res) => {
+  const { mensaje, historial = [] } = req.body;
+  const id_usuario = req.usuario.id;
+  const id_rol = req.usuario.id_rol;
 
+  // 1. Configurar cabeceras para Streaming (SSE)
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+
+  try {
+    // 2. Validar que sea Apoderado (Rol 3)
+    if (id_rol !== 3) {
+      res.write(`data: ${JSON.stringify({ texto: "Este asistente es exclusivo para apoderados." })}\n\n`);
+      res.write(`data: [DONE]\n\n`);
+      return res.end();
+    }
+
+    // 3. Obtener el contexto del niño desde PostgreSQL
+    const userQuery = await pool.query('SELECT id_apoderado FROM usuarios WHERE id_usuario = $1', [id_usuario]);
+    const id_apoderado = userQuery.rows[0]?.id_apoderado;
+
+    if (!id_apoderado) {
+      res.write(`data: ${JSON.stringify({ texto: "Tu cuenta no está vinculada. Contacta a administración." })}\n\n`);
+      res.write(`data: [DONE]\n\n`);
+      return res.end();
+    }
+
+    const hijosQuery = await pool.query(`
+      SELECT 
+        n.nombres AS nombre_nino,
+        (SELECT estado_asistencia::text FROM asistencias a WHERE a.id_nino = n.id_nino AND a.fecha = CURRENT_DATE LIMIT 1) AS asistencia_hoy,
+        (SELECT COALESCE(SUM(monto), 0) FROM mensualidades m JOIN matriculas mat ON m.id_matricula = mat.id_matricula WHERE mat.id_nino = n.id_nino AND m.estado_pago IN ('pendiente', 'vencido')) AS deuda_total
+      FROM ninos n
+      INNER JOIN nino_apoderado na ON n.id_nino = na.id_nino
+      WHERE na.id_apoderado = $1
+    `, [id_apoderado]);
+
+    const contextoHijos = hijosQuery.rows.map(h => 
+      `Hijo: ${h.nombre_nino}, Asistencia hoy: ${h.asistencia_hoy || 'No registrada'}, Deuda pendiente: S/ ${h.deuda_total}`
+    ).join('\n');
+
+    // 4. Preparar el historial para el nuevo SDK (role: 'user' | 'model')
+    const contents = historial.map(msg => ({
+      role: msg.role === 'user' ? 'user' : 'model',
+      parts: [{ text: msg.content }]
+    }));
+
+    // Gemini exige que el primer mensaje sea del usuario. Eliminamos el saludo inicial del bot si existe.
+    while (contents.length > 0 && contents[0].role === 'model') {
+      contents.shift(); 
+    }
+
+    // Agregamos el mensaje actual del usuario
+    contents.push({ role: 'user', parts: [{ text: mensaje }] });
+
+    // 5. Llamar a Gemini con Streaming (Sintaxis del nuevo SDK)
+    const stream = await ai.models.generateContentStream({
+      model: "gemini-3.5-flash-lite", // Modelo recomendado
+      contents: contents,
+      config: {
+        systemInstruction: `Eres el asistente virtual de "MundoWeb", un centro de estimulación temprana. 
+        Responde de forma amable, breve y en español.
+        Tienes acceso a los siguientes datos reales de los hijos del apoderado que te consulta:
+        ${contextoHijos}
+        
+        Instrucciones:
+        - Si el usuario pregunta por la asistencia, usa los datos de arriba.
+        - Si pregunta por deudas, usa el monto total.
+        - Si no tienes el dato exacto, di que no tienes esa información y sugiere contactar a administración.
+        - No inventes información.`
+      }
+    });
+
+    // 6. Reenviar el stream al frontend
+    for await (const chunk of stream) {
+      const chunkText = chunk.text; // <-- Propiedad, no función
+      if (chunkText) {
+        res.write(`data: ${JSON.stringify({ texto: chunkText })}\n\n`);
+      }
+    }
+
+    res.write(`data: [DONE]\n\n`);
+    res.end();
+
+  } catch (error) {
+    console.error("Error en Gemini:", error);
+    res.write(`data: ${JSON.stringify({ texto: "Lo siento, tuve un problema al procesar tu consulta." })}\n\n`);
+    res.write(`data: [DONE]\n\n`);
+    res.end();
+  }
+});
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {

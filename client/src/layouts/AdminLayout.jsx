@@ -1,4 +1,4 @@
-// client/src/layouts/AdminLayout.jsx
+import ChatWidget from '../components/ChatWidget';
 import React, { useState, useEffect } from 'react';
 import { Outlet, NavLink, useNavigate } from 'react-router-dom';
 import './AdminLayout.css';
@@ -28,7 +28,6 @@ const AdminLayout = () => {
     return <div>Cargando...</div>; 
   }
 
-  // Definimos si es admin (asumiendo que el ID de admin es 1)
   const isAdmin = usuario.id_rol === 1; 
   // Si es docente o admin, puede ver asistencia
   const isDocenteOrAdmin = usuario.id_rol === 1 || usuario.id_rol === 2;
@@ -90,11 +89,14 @@ const AdminLayout = () => {
           </div>
         </header>
         
-	{/* Aquí se renderizarán las páginas (Dashboard, Niños, etc.) */}
+	      {/* Aquí se renderizarán las páginas (Dashboard, Niños, etc.) */}
         <div className="content-area">
           <Outlet />
         </div>
       </main>
+      
+      <ChatWidget /> 
+      
     </div>
   );
 };
